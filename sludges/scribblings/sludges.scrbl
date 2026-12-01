@@ -193,6 +193,10 @@ This defines:
         @racketidfont{Any -> Boolean}.}
   @item{@racketidfont{person-first}, @racketidfont{person-last} as
         selectors with signatures @racketidfont{Person -> String}.}
+  @item{In ASL, @racketidfont{set-person-first!} and
+        @racketidfont{set-person-last!} as setters that check the new
+        value against @racketidfont{String}, so a wrong-typed value is
+        reported at the setter and is not stored.}
   @item{@racketidfont{Person} as a signature matching any
         valid instance of struct @racketidfont{person}.}
   @item{@racketidfont{PersonOf} as a parametric signature constructor:
@@ -434,18 +438,21 @@ Intervals describe numeric ranges.  A @litchar{<} in the name
 indicates an open (exclusive) endpoint; absence of @litchar{<} means
 closed (inclusive).
 
-For technical reasons of how signatures are implemented in the student languages,
-interval signatures are currently only usable within @racket[define-type].
+An interval form can be used wherever a signature can: in
+@racket[define-type], in a @racket[:] declaration, and in a typed
+struct field, also nested in another signature.  A violation of an
+interval written directly reads ``expected a value in
+(integer-from-to 3 5), but got 6''.
 
 @racketblock[
- ; This works
+(code:comment "named with define-type")
 (define-type Int-3-5 (integer-from-to 3 5))
 (: M Int-3-5)
 (define M 4)
 
-; This gives a syntax error
-(: N (integer-from-to 3 5)) 
-(define N 4)   
+(code:comment "used directly")
+(: N (integer-from-to 3 5))
+(define N 4)
 ]
 
 

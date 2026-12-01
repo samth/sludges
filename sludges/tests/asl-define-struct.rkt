@@ -108,3 +108,25 @@
 
 (check-expect (map pet-name (list (make-pet "A" 1) (make-pet "B" 2)))
               (list "A" "B"))
+
+;; ========================================
+;; Typed setters check the new value
+;; ========================================
+
+;; A bad value raises at the setter, so check-error catches it, and the
+;; field keeps its old value.
+(define p-bad (make-pet "Rex" 5))
+(check-error (set-pet-age! p-bad "old")
+             "expected a Natural, but got \"old\"")
+(check-expect (pet-age p-bad) 5)
+
+;; The struct argument is left to the native setter.
+(check-error (set-pet-age! 5 1) "set-pet-age!: expects a pet, given 5")
+
+;; A setter can close a cycle, and then set a field of the cyclic
+;; structure without traversing it.
+(define-struct node [(val Integer) (next (one-of False Node))])
+(define cyc (make-node 1 #false))
+(set-node-next! cyc cyc)
+(set-node-val! cyc 2)
+(check-error (set-node-val! cyc "x"))

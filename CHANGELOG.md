@@ -11,6 +11,25 @@ and never `1.0.0` or `2.0.0`.
 
 ## [Unreleased]
 
+## [1.5] - 2026-12-01
+
+### Changed
+
+- Interval forms such as `(integer-from-to 1 10)` now work wherever a
+  signature does: in `:` declarations and typed struct fields, and nested
+  in other signatures such as `(ListOf (integer-from-to 1 3))`, also within
+  `define-type`.  Before, they worked only directly inside `define-type`,
+  and anywhere else failed with "invalid signature".  A violation of an
+  interval written directly reads "expected a value in
+  (integer-from-to 1 10), but got 11".
+
+### Fixed
+
+- In ASL, the setters of a typed struct check the new value.  Before, a
+  wrong-typed value was stored unchecked, and the violation surfaced only
+  when a selector later read it, so `check-error` around the setter call
+  failed.
+
 ## [1.4] - 2026-11-12
 
 ### Added
@@ -125,7 +144,8 @@ First public release.
 - A standalone teachpack, `sludges/dist/sludges.rkt`, that can be added in
   DrRacket without installing the package.
 
-[Unreleased]: https://github.com/atom-sw/sludges/compare/v1.4...HEAD
+[Unreleased]: https://github.com/atom-sw/sludges/compare/v1.5...HEAD
+[1.5]: https://github.com/atom-sw/sludges/compare/v1.4...v1.5
 [1.4]: https://github.com/atom-sw/sludges/compare/v1.3...v1.4
 [1.3]: https://github.com/atom-sw/sludges/releases/tag/v1.3
 [1.2.1]: https://github.com/atom-sw/sludges/releases/tag/v1.2.1

@@ -6,7 +6,8 @@
 
 ;; sludges: Extensions to HtDP student languages signatures
 
-(require (only-in lang/private/signature-syntax mixed signature predicate combined)
+(require (only-in lang/private/signature-syntax mixed signature predicate combined
+                  [: student:])
          (only-in lang/posn posn? posn-x posn-y)
          (only-in mrlib/image-core image?)
          racket/lazy-require
@@ -331,6 +332,10 @@
 ;;   (number-from< lo)        → (lo, +∞)   (open lo)
 ;;   (number-to hi)           → (-∞, hi]   (closed hi)
 ;;   (number-<to hi)          → (-∞, hi)   (open hi)
+;;
+;; The student languages cannot parse an interval form as a signature, so
+;; every place that takes a signature rewrites them first: define-type, the
+;; field signatures of a typed struct, and `:` (see expand-interval-forms).
 
 
 ;; ## Integer intervals
@@ -468,6 +473,7 @@
 ;;   constructor  : (Sig1 Sig2 ... -> StructSig)
 ;;   predicate    : (Any -> Boolean)
 ;;   selector_i   : (StructSig -> Sig_i)
+;;   setter_i     : (Any Sig_i -> Any)   (ASL only)
 ;;
 ;; proc-name-syms  : (listof symbol?) — names for all proc names
 ;;                    order: (make-X X? X-f1 ... X-fN [set-X-f1! ...])
@@ -506,10 +512,29 @@
                                            #f)
                  (list-ref rest-vals (+ sel-start i)))
                 (loop (+ i 1) (cdr names) (cdr sigs))))))
+  ;; Wrap setters, which only ASL generates, right after the selectors:
+  ;; (Any field-sig_i -> Any).  Unwrapped, a setter would store a bad value
+  ;; unchecked, and the violation would surface only when a selector later
+  ;; reads it: away from its cause, and outside a check-error around the
+  ;; setter call.  The struct argument is left to the native setter, which
+  ;; rejects a non-instance: checking it against struct-sig would traverse
+  ;; the whole structure, which loops on a cyclic one.
+  (define set-start (+ sel-start num-fields))
+  (define set-names
+    (let ([names (cddr proc-name-syms)])
+      (if (> (length names) num-fields) (list-tail names num-fields) '())))
+  (define wrapped-sets
+    (for/list ([name (in-list set-names)]
+               [sig (in-list field-sigs)]
+               [i (in-naturals)])
+      (apply-signature
+       (make-procedure-signature name (list Any sig) Any #f)
+       (list-ref rest-vals (+ set-start i)))))
   ;; Rebuild rest-vals with wrapped procs replacing originals.
   ;; Positions: [0..ctor-idx-1] unchanged (tmp vals),
   ;;            ctor-idx, pred-idx, sel-start..sel-start+N-1 replaced,
-  ;;            everything after (ASL setters) unchanged.
+  ;;            set-start..set-start+N-1 replaced in ASL,
+  ;;            everything after unchanged.
   (let loop ([i 0] [vals rest-vals])
     (cond
       [(null? vals) '()]
@@ -517,6 +542,9 @@
       [(= i pred-idx) (cons wrapped-pred (loop (+ i 1) (cdr vals)))]
       [(and (>= i sel-start) (< i (+ sel-start num-fields)))
        (cons (list-ref wrapped-sels (- i sel-start))
+             (loop (+ i 1) (cdr vals)))]
+      [(and (>= i set-start) (< i (+ set-start (length wrapped-sets))))
+       (cons (list-ref wrapped-sets (- i set-start))
              (loop (+ i 1) (cdr vals)))]
       [else (cons (car vals) (loop (+ i 1) (cdr vals)))])))
 
@@ -621,6 +649,24 @@
                        (cons #'intermediate-define-struct #'rest)
                        stx stx)])]))
 
+
+
+;; # Signature Declarations: `:`
+
+;; `:` shadows the student languages' `:` only to rewrite the interval forms
+;; in its signature (see expand-interval-forms), and expands into the
+;; original.  Their #%module-begin finds the declarations by the binding of
+;; that original `:`, which it uses as a stop form when partially expanding
+;; the module body, so it never sees this macro, only its expansion.  The
+;; same holds inside `local`, which ignores declarations either way.
+;; Malformed uses pass through unchanged, so they get the native errors.
+(define-syntax (sludges: stx)
+  (syntax-case stx ()
+    [(_ id sig)
+     (with-syntax ([sig* (expand-interval-forms #'sig #'sig)])
+       (syntax/loc stx (student: id sig*)))]
+    [(_ . rest)
+     (syntax/loc stx (student: . rest))]))
 
 
 ;; # Tests that expect an error: check-error
@@ -1221,8 +1267,9 @@
 
   ;; ## Interval constructor helpers
 
-  ;; Rewrite interval constructor calls inside define-type bodies into
+  ;; Rewrite interval constructor calls inside a signature into
   ;; (predicate ...) forms, so they are valid in the signature DSL.
+  ;; define-type, typed struct fields, and `:` all call this.
   ;;
   ;; Standalone usage like (integer-from-to 0 6) passes through
   ;; parse-signature's (?signature-abstr ?signature ...) case, which tries
@@ -1230,23 +1277,23 @@
   ;; the call into (predicate (let () <validation> (lambda (n) <test>))),
   ;; we produce a form that parse-signature handles natively.
   ;;
-  ;; The rewrite recurses into DSL keywords (mixed, one-of, enum, combined,
-  ;; property) but NOT into predicate bodies (those are user expressions).
-  ;; Identifiers and other atomic forms are left unchanged.
+  ;; The rewrite recurses into every position where parse-signature expects
+  ;; a signature: the operands of mixed, one-of, combined, ->, ListOf,
+  ;; VectorOf, and any type constructor application such as (PosnOf A B).
+  ;; It leaves alone the operands that are expressions, not signatures:
+  ;; the body of predicate and the values of enum.  Identifiers and other
+  ;; atomic forms are left unchanged.
   ;;
   ;; dsl-ctx — syntax object carrying the signature-DSL lexical context
-  ;;           (from the define-type call site), used for `predicate` so
-  ;;           that parse-signature recognises it.
+  ;;           (from the call site), used for `predicate` so that
+  ;;           parse-signature recognises it.
   (define (expand-interval-forms body dsl-ctx)
 
-    ;; Is stx a DSL keyword head (mixed/one-of, enum, combined, property)?
-    ;; We recurse into these forms.  We do NOT include predicate, ListOf,
-    ;; VectorOf, -> because their sub-expressions are not signature-DSL
-    ;; forms (they are predicates, type parameters, or return types that
-    ;; parse-signature handles specially).
-    (define (dsl-recurse-head? stx)
+    ;; Is stx the head of a form whose operands are expressions rather
+    ;; than signatures?  The rewrite does not recurse into these.
+    (define (expression-operands-head? stx)
       (and (identifier? stx)
-           (memq (syntax-e stx) '(mixed one-of enum combined property))))
+           (memq (syntax-e stx) '(predicate enum))))
 
     ;; Build a (predicate (let () <checks> (lambda (n) <test>))) form.
     ;; ctx    — syntax object for source location
@@ -1258,14 +1305,23 @@
     ;; parse-signature recognises the DSL keyword.
     ;; `let`, `lambda` get rb-ctx (racket/base context) so that
     ;; multi-body let and lambda work in all student languages.
+    ;;
+    ;; The form carries its source text, such as "(integer-from-to 1 10)",
+    ;; as a preserved syntax property: parse-signature gives a nested
+    ;; predicate no name, so the violation message reads it from the
+    ;; signature's syntax instead (see interval-signature-text).
     (define (make-pred-form ctx n-id checks test)
-      (datum->syntax
-       ctx
-       `(,(datum->syntax dsl-ctx 'predicate ctx)
-         (,(datum->syntax rb-ctx 'let ctx) ()
-          ,@checks
-          (,(datum->syntax rb-ctx 'lambda ctx) (,n-id) ,test)))
-       ctx))
+      (syntax-property
+       (datum->syntax
+        ctx
+        `(,(datum->syntax dsl-ctx 'predicate ctx)
+          (,(datum->syntax rb-ctx 'let ctx) ()
+           ,@checks
+           (,(datum->syntax rb-ctx 'lambda ctx) (,n-id) ,test)))
+        ctx)
+       'sludges-interval
+       (format "~s" (syntax->datum ctx))
+       #t))
 
     ;; Build an (unless (pred arg) (error ...)) form.
     ;; All identifiers use rb-ctx (racket/base).
@@ -1498,11 +1554,13 @@
         [rewritten rewritten]
         [else
          (syntax-case stx ()
-           ;; DSL keyword: recurse into sub-forms
+           ;; Signature operands: recurse into every element.  The head
+           ;; is walked too, since in (A B -> C) it is a signature; an
+           ;; identifier head, and `->`, are left unchanged.
            [(head sub ...)
-            (dsl-recurse-head? #'head)
-            (with-syntax ([(sub* ...) (map walk (syntax->list #'(sub ...)))])
-              (datum->syntax stx (cons #'head (syntax->list #'(sub* ...))) stx))]
+            (not (expression-operands-head? #'head))
+            (with-syntax ([(elem* ...) (map walk (syntax->list #'(head sub ...)))])
+              (datum->syntax stx (syntax->list #'(elem* ...)) stx))]
            ;; Anything else: leave unchanged
            [_ stx])]))
 
@@ -1696,8 +1754,13 @@
   ;; The expansion surgery handles both cases: the extra setter names
   ;; on the define-values LHS are simply passed through (ASL never
   ;; triggers first-order wrapping).
-  (define (expand-typed-struct call-site-stx name-stx field-names-stx field-sigs-stx)
-    (let* ([sig-name (make-signature-name name-stx)]
+  (define (expand-typed-struct call-site-stx name-stx field-names-stx field-sigs-stx*)
+    (let* ([field-sigs-stx
+            (datum->syntax field-sigs-stx*
+                           (map (lambda (sig) (expand-interval-forms sig sig))
+                                (syntax->list field-sigs-stx*))
+                           field-sigs-stx*)]
+           [sig-name (make-signature-name name-stx)]
            [sig-of-name (make-parametric-signature-name name-stx)]
            [num-fields (length (syntax->list field-names-stx))]
            [first-order? (bsl-context? call-site-stx)]
@@ -1757,6 +1820,13 @@
 
 
 ;; ## Enhanced signature violation messages & deduplication
+
+;; The source text of an interval form written inside a larger signature,
+;; such as "(integer-from-to 1 10)", or #f.  The signature has no name, so
+;; the text stands in for one (see make-pred-form).
+(define (interval-signature-text sig)
+  (let ([stx (signature-syntax sig)])
+    (and (syntax? stx) (syntax-property stx 'sludges-interval))))
 
 ;; Override the signature-violation-proc to:
 ;;
@@ -1832,7 +1902,12 @@
   (signature-violation-proc
    (lambda (obj sig message blame-srcloc)
      (let ([enhanced-message
-             (if (and (not message) (signature-name sig))
+             (cond
+               [(and (not message) (not (signature-name sig))
+                     (interval-signature-text sig))
+                => (lambda (text)
+                     (format "expected a value in ~a, but got ~e" text obj))]
+               [(and (not message) (signature-name sig))
                  (let* ([name (signature-name sig)]
                         [name-str (if (symbol? name) (symbol->string name)
                                       (format "~a" name))]
@@ -1840,8 +1915,8 @@
                                           (memv (char-downcase (string-ref name-str 0))
                                                 '(#\a #\e #\i #\o #\u)))
                                      "an" "a")])
-                   (format "expected ~a ~a, but got ~e" article name obj))
-                 message)])
+                   (format "expected ~a ~a, but got ~e" article name obj))]
+               [else message])])
        (if (raise-signature-violations?)
            ;; Inside a check-error: raise, so that check-error sees the
            ;; violation as an error; skip logging, srcloc fix-up and dedup.
@@ -1896,7 +1971,8 @@
 
 ;; # Module exports
 
-(provide one-of
+(provide (rename-out [sludges: :])
+         one-of
          define-type
          define-type-constructor
          define-header
